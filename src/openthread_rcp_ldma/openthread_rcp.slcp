@@ -1,0 +1,134 @@
+project_name: openthread_rcp
+label: OpenThread - RCP
+package: openthread
+category: OpenThread Examples
+quality: production
+description: OpenThread RCP firmware with a USART + LDMA UART driver (no iostream). Derived from the `ot-rcp` example
+  Simplicity SDK project.
+author: Nerivec
+sdk:
+  vendor: silabs
+  id: simplicity_sdk
+  version: 2026.6.2
+toolchain_settings: []
+
+component:
+  - id: sl_main
+  - id: ot_stack_rcp
+  - id: ot_crash_handler
+  # UART: own USART + LDMA driver (ot_uart_ldma.c) instead of iostream
+  - id: emlib_usart
+  - id: emlib_cmu
+  - id: emlib_gpio
+  - id: gpio
+  - id: dma_manager
+  - id: rail_util_pti
+  - id: bootloader_interface
+  - id: clock_manager
+  - id: ot_reset_utils
+  # Platform - Enable LTO for gcc and llvm by installing the following component
+  - id: toolchain_gcc_lto
+    condition:
+      - toolchain_gcc
+  - id: toolchain_llvm_lto
+    condition:
+      - toolchain_llvm
+
+define:
+  - name: OPENTHREAD_CONFIG_MAC_SOFTWARE_CSMA_BACKOFF_ENABLE
+    value: 1
+  - name: OPENTHREAD_CONFIG_MAC_SOFTWARE_RETRANSMIT_ENABLE
+    value: 1
+  - name: OPENTHREAD_CONFIG_MAC_SOFTWARE_TX_TIMING_ENABLE
+    value: 1
+  ## make OT more reliable in less than ideal RF environment
+  - name: OPENTHREAD_CONFIG_TMF_ADDRESS_QUERY_MAX_RETRY_DELAY
+    value: 120
+  - name: OPENTHREAD_CONFIG_MAC_DEFAULT_MAX_FRAME_RETRIES_DIRECT
+    value: 15
+  - name: OPENTHREAD_CONFIG_MAC_DEFAULT_MAX_FRAME_RETRIES_INDIRECT
+    value: 1
+  - name: OPENTHREAD_CONFIG_MAC_MAX_TX_ATTEMPTS_INDIRECT_POLLS
+    value: 16
+
+configuration:
+  - name: SL_MAIN_START_TASK_STACK_SIZE_BYTES
+    value: 2752
+    condition:
+      - sl_main
+  - name: SL_BOARD_ENABLE_VCOM
+    value: 1
+  # By default, OTBR is configured to work with 460800 baud rate on UART
+  - name: SL_IOSTREAM_USART_VCOM_BAUDRATE
+    value: 460800
+    condition:
+      - iostream_usart
+  - name: SL_IOSTREAM_EUSART_VCOM_BAUDRATE
+    value: 460800
+    condition:
+      - iostream_eusart
+  - name: OPENTHREAD_CONFIG_HEAP_EXTERNAL_ENABLE
+    value: 0
+  - name: OPENTHREAD_CONFIG_LOG_OUTPUT
+    value: OPENTHREAD_CONFIG_LOG_OUTPUT_PLATFORM_DEFINED
+    condition:
+      - ot_rtt_log
+  - name: BUFFER_SIZE_UP
+    value: 768
+    condition:
+      - ot_rtt_log
+  - name: BUFFER_SIZE_DOWN
+    value: 0
+    condition:
+      - ot_rtt_log
+  - name: CIRCULAR_QUEUE_LEN_MAX
+    value: 16
+  - name: SL_IOSTREAM_USART_VCOM_FLOW_CONTROL_TYPE
+    value: usartHwFlowControlCtsAndRts
+    condition:
+      - iostream_usart
+  - name: SL_IOSTREAM_EUSART_VCOM_FLOW_CONTROL_TYPE
+    value: SL_IOSTREAM_EUSART_UART_FLOW_CTRL_CTS_RTS
+    condition:
+      - iostream_eusart
+  - name: SL_OPENTHREAD_STACK_TASK_MEM_SIZE
+    value: 4608
+  - name: SL_STACK_SIZE
+    value: 4096
+    condition:
+      - kernel
+  # custom from ot-rcp
+  # https://docs.silabs.com/gecko-platform/latest/platform-service/iostream-uart#rx-buffer-size
+  - name: SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE
+    value: 512
+    condition:
+      - iostream_usart
+  - name: SL_IOSTREAM_EUSART_VCOM_RX_BUFFER_SIZE
+    value: 512
+    condition:
+      - iostream_eusart
+  - name: OPENTHREAD_CONFIG_LINK_RAW_ENABLE
+    value: 1
+  # uint16_t
+  - name: OPENTHREAD_CONFIG_MLE_MAX_CHILDREN
+    value: 128
+
+include:
+  - path: .
+    file_list:
+      - path: app.h
+  - path: config
+    file_list:
+      - path: sl_ot_uart_ldma_config.h
+
+source:
+  - path: app.c
+  - path: ot_uart_ldma.c
+
+filter:
+  - name: Wireless Technology
+    value: [Thread]
+  - name: Device Type
+    value: [RCP]
+  - name: Project Difficulty
+    value: [Advanced]
