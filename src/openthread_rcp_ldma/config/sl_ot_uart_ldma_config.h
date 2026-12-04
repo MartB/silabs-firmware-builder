@@ -24,11 +24,14 @@
 // usartStopbits1 / usartStopbits2 ...
 #define SL_IOSTREAM_USART_VCOM_STOP_BITS             usartStopbits1
 
-// uartFlowControlNone / usartHwFlowControlCtsAndRts / usartHwFlowControlCts / usartHwFlowControlRts.
-// uartFlowControlSoftware is accepted but runs without flow control.
+// uartFlowControlNone / usartHwFlowControlCtsAndRts / usartHwFlowControlCts / usartHwFlowControlRts /
+// uartFlowControlSoftware (XON/XOFF; only for hosts that strip XON/XOFF themselves, e.g. Linux
+// termios IXON | IXOFF. OTBR does not, see ot_uart_ldma.c).
+// RTS is driven by the driver as a GPIO from the RX ring fill level, CTS by the USART.
 #define SL_IOSTREAM_USART_VCOM_FLOW_CONTROL_TYPE     uartFlowControlNone
 
-// RX ring size in bytes: power of two, each half at most 2048 (one LDMA descriptor).
+// RX ring size in bytes: power of two. Each ring segment (half of it without RTS / XON/XOFF,
+// otherwise 1/SL_OT_UART_LDMA_RX_SEGMENTS) is one LDMA descriptor, at most 2048 bytes.
 #define SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE        4096
 
 #define SL_IOSTREAM_USART_VCOM_PERIPHERAL            USART0
@@ -45,5 +48,26 @@
 
 #define SL_IOSTREAM_USART_VCOM_RTS_PORT              0
 #define SL_IOSTREAM_USART_VCOM_RTS_PIN               0
+
+// RX flow control, used with RTS and XON/XOFF only.
+//
+// Number of ring segments (power of two, 2 .. 16). The "stop" decision is made in the LDMA
+// interrupt at the end of each segment, so up to one segment is received before it takes effect.
+#ifndef SL_OT_UART_LDMA_RX_SEGMENTS
+#define SL_OT_UART_LDMA_RX_SEGMENTS                  8
+#endif
+
+// High watermark: deassert RTS / send XOFF when less than this many bytes are free in the ring.
+// At least two segments. The peer may send (this - one segment) more bytes before data is lost;
+// with the defaults and a 4096 byte ring: stop below 1536 free, 1024 bytes of room for a
+// USB-serial bridge that keeps sending for a while.
+#ifndef SL_OT_UART_LDMA_RX_FLOW_STOP_FREE
+#define SL_OT_UART_LDMA_RX_FLOW_STOP_FREE            ((SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE * 3) / 8)
+#endif
+
+// Low watermark: assert RTS / send XON again when fewer than this many bytes are unread.
+#ifndef SL_OT_UART_LDMA_RX_FLOW_RESUME_FILL
+#define SL_OT_UART_LDMA_RX_FLOW_RESUME_FILL          (SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE / 4)
+#endif
 
 #endif // SL_OT_UART_LDMA_CONFIG_H
