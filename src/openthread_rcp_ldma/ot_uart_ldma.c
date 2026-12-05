@@ -47,6 +47,14 @@
  *
  * Limits:
  *  - Bare metal only (no kernel, no power manager).
+ *  - The RX byte count (overrun detection, fill level) is exact as long as the
+ *    LDMA interrupt runs at least once while the DMA writes one ring, i.e. is
+ *    not held off for a whole segment. If it is, the count can come out one
+ *    ring short and an overrun goes unnoticed (the HDLC FCS still rejects the
+ *    damaged frame).
+ *  - An LDMA error resets the chip. Only a bus fault causes one, which cannot
+ *    happen with these buffers in RAM; the channel would stay stopped and the
+ *    RCP deaf until a reset otherwise, and the host recovers from a reset.
  *  - XON/XOFF: a lost XON (line error, ring overrun) leaves TX paused until the
  *    host sends another XON, a ring overrun (treated as XON) or the XOFF
  *    timeout. The timeout is measured by the main loop from the moment it first
@@ -193,14 +201,15 @@ static bool    sRxChannelAllocated = false;
 static bool    sTxChannelAllocated = false;
 static bool    sEnabled            = false;
 
-// RX position comes from the DMA destination register alone. The segment counter
-// is only used for overrun detection; it may undercount if the LDMA IRQ is held
-// off for longer than one segment, which can only make detection late, never wrong.
-// sRxReadIdx is written by the main loop only and read by the LDMA interrupt
-// (flow control); a single aligned word, so no lock is needed.
-static volatile uint32_t sRxSegsDone;
-static volatile uint32_t sRxReadIdx;   // 0 .. ring size - 1
-static uint32_t          sRxReadTotal; // bytes consumed or skipped (wraps), same scale as sRxSegsDone * segment
+// RX byte counts, both wrapping at 2^32; the ring index is the count modulo the
+// ring size. The DMA position comes from the destination register alone:
+// sRxWritten is the number of bytes the DMA had written when the LDMA interrupt
+// last ran, and rxWrittenTotal() adds what it has written since, which DST
+// gives exactly while that is less than one ring.
+// sRxReadTotal is written by the main loop only and read by the LDMA interrupt
+// (flow control); single aligned words, so no lock is needed.
+static volatile uint32_t sRxWritten;
+static volatile uint32_t sRxReadTotal; // bytes consumed or skipped
 
 // RX flow control state: true while the peer is told to stop (RTS high / XOFF
 // sent or on its way out). Set by the LDMA interrupt, cleared by the main loop
@@ -278,12 +287,28 @@ static uint32_t rxWriteIdx(void)
     return (LDMA0->CH[sRxChannel].DST - (uint32_t)(uintptr_t)sRxRing) & OTU_RX_MASK;
 }
 
-// Bytes between reader and writer. Bytes handed to OpenThread but not yet
-// acknowledged by advancing sRxReadIdx still count, they are decoded in place.
+// Bytes written by the DMA so far (wraps). sRxWritten is read before DST: an
+// interrupt in between can only leave the base older than DST, never newer.
 // Usable from the LDMA interrupt.
+static uint32_t rxWrittenTotal(void)
+{
+    uint32_t base = sRxWritten;
+
+    return base + ((rxWriteIdx() - base) & OTU_RX_MASK);
+}
+
+static uint32_t rxReadIdx(void)
+{
+    return sRxReadTotal & OTU_RX_MASK;
+}
+
+// Bytes between reader and writer, 0 .. ring size (a full ring is not empty);
+// more than the ring size after an overrun. Bytes handed to OpenThread but not
+// yet acknowledged by advancing sRxReadTotal still count, they are decoded in
+// place. Usable from the LDMA interrupt.
 static uint32_t rxFill(void)
 {
-    return (rxWriteIdx() - sRxReadIdx) & OTU_RX_MASK;
+    return rxWrittenTotal() - sRxReadTotal;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -482,9 +507,11 @@ static void txPeerXoffTick(void)
 // finds the newer one again. That is no later than without the interrupt scan.
 static void rxApplyPeerFlow(uint32_t aAvail)
 {
+    uint32_t rd = sRxReadTotal;
+
     for (uint32_t n = aAvail; n > 0u; n--)
     {
-        uint8_t byte = sRxRing[(sRxReadIdx + n - 1u) & OTU_RX_MASK];
+        uint8_t byte = sRxRing[(rd + n - 1u) & OTU_RX_MASK];
 
         if (OTU_IS_XON_XOFF(byte))
         {
@@ -508,10 +535,11 @@ static void rxApplyPeerFlow(uint32_t aAvail)
 // byte (same state, no change) or a more recent one, which then wins.
 static void rxIrqApplyPeerFlow(void)
 {
-    uint32_t wr     = rxWriteIdx();
-    uint32_t inSeg  = wr & (OTU_RX_SEG_SIZE - 1u); // bytes already in the segment being filled
-    uint32_t unread = (wr - sRxReadIdx) & OTU_RX_MASK;
-    uint32_t count  = OTU_RX_SEG_SIZE + inSeg;
+    uint32_t written = rxWrittenTotal();
+    uint32_t wr      = written & OTU_RX_MASK;
+    uint32_t inSeg   = wr & (OTU_RX_SEG_SIZE - 1u); // bytes already in the segment being filled
+    uint32_t unread  = written - sRxReadTotal;
+    uint32_t count   = OTU_RX_SEG_SIZE + inSeg;
 
     if (count > unread)
     {
@@ -617,9 +645,20 @@ static void rxDeliver(const uint8_t *aBuf, uint32_t aLength)
 /* DMA interrupt callbacks (DMA Manager dispatches from LDMA_IRQHandler,      */
 /* after clearing the channel flag)                                          */
 
+// The DMA Manager calls the channel callback for an LDMA error as well. See the
+// header comment: the stopped channel cannot be brought back from here.
+static void dmaCheckError(uint8_t aChannel)
+{
+    if (sl_dma_manager_get_pending_errors(aChannel) != 0u)
+    {
+        NVIC_SystemReset();
+    }
+}
+
 static void rxDmaIrq(void)
 {
-    sRxSegsDone++;
+    dmaCheckError(sRxChannel);
+    sRxWritten = rxWrittenTotal();
     if (OTU_FLOW_XONXOFF)
     {
         rxIrqApplyPeerFlow();
@@ -649,6 +688,7 @@ static void startTxChunk(void)
 
 static void txDmaIrq(void)
 {
+    dmaCheckError(sTxChannel);
     if (sTxRemaining > 0u)
     {
         startTxChunk();
@@ -663,11 +703,12 @@ static void txDmaIrq(void)
 /* ------------------------------------------------------------------------- */
 /* RX ring                                                                   */
 
-// True only if the DMA has certainly overwritten unread data: completed segments
-// alone are already more than a ring ahead of the reader.
-static bool rxOverrun(void)
+// True if the DMA has written more than a ring past aFrom, i.e. has overwritten
+// the byte there. Also true if the count came out short (see the header
+// comment) and the writer seems to be behind the reader.
+static bool rxLappedSince(uint32_t aFrom)
 {
-    return (int32_t)((sRxSegsDone * OTU_RX_SEG_SIZE) - sRxReadTotal) > (int32_t)OTU_RX_RING_SIZE;
+    return (rxWrittenTotal() - aFrom) > OTU_RX_RING_SIZE;
 }
 
 // Skip to the current write position after an overrun and make the HDLC
@@ -675,14 +716,8 @@ static bool rxOverrun(void)
 static void rxResync(void)
 {
     static const uint8_t flag = OTU_HDLC_FLAG;
-    uint32_t             wr   = rxWriteIdx();
 
-    sRxReadTotal += (wr - sRxReadIdx) & OTU_RX_MASK;
-    sRxReadIdx = wr;
-    while (rxOverrun())
-    {
-        sRxReadTotal += OTU_RX_RING_SIZE; // the reader was whole laps behind
-    }
+    sRxReadTotal = rxWrittenTotal();
 
     sRxRingOverruns++;
     sRxLogPending = true;
@@ -702,14 +737,15 @@ static void rxResync(void)
 
 static bool rxPending(void)
 {
-    return sEnabled && (rxWriteIdx() != sRxReadIdx);
+    return sEnabled && (rxWrittenTotal() != sRxReadTotal);
 }
 
 static void processReceive(void)
 {
+    uint32_t start = sRxReadTotal;
     uint32_t avail;
 
-    if (rxOverrun())
+    if (rxLappedSince(start))
     {
         rxResync();
         return;
@@ -724,7 +760,7 @@ static void processReceive(void)
 
     while (avail > 0u)
     {
-        uint32_t idx = sRxReadIdx;
+        uint32_t idx = rxReadIdx();
         uint32_t len = OTU_RX_RING_SIZE - idx;
 
         if (len > avail)
@@ -733,14 +769,15 @@ static void processReceive(void)
         }
 
         rxDeliver(&sRxRing[idx], len);
-        sRxReadIdx = (idx + len) & OTU_RX_MASK;
         sRxReadTotal += len;
         avail -= len;
     }
 
-    // The DMA may have lapped the reader while OpenThread was decoding; the
-    // bytes passed above could then have been overwritten underneath it.
-    if (rxOverrun())
+    // Decoding is in place: if the DMA got more than a ring past the first byte
+    // passed above while OpenThread was decoding, bytes may have been
+    // overwritten underneath it (and with a lap past the last one, unread data
+    // is lost as well).
+    if (rxLappedSince(start))
     {
         rxResync();
         return;
@@ -861,8 +898,7 @@ static otError dmaInit(void)
             SL_HAL_LDMA_DESCRIPTOR_LINKABS_ADDR_TO_LINKADDR(&sRxDesc[(i + 1u) & (OTU_RX_SEGS - 1u)]);
     }
 
-    sRxSegsDone  = 0;
-    sRxReadIdx   = 0;
+    sRxWritten   = 0;
     sRxReadTotal = 0;
     if (OTU_RX_FLOW)
     {
