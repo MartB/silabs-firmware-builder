@@ -70,4 +70,11 @@
 #define SL_OT_UART_LDMA_RX_FLOW_RESUME_FILL          (SL_IOSTREAM_USART_VCOM_RX_BUFFER_SIZE / 4)
 #endif
 
+// XON/XOFF only: TX paused by an XOFF from the peer continues on its own after this many
+// milliseconds without an XON (lost XON, or a noise byte that looked like XOFF). 0 = wait for the
+// XON forever. Checked by the main loop, counted and logged.
+#ifndef SL_OT_UART_LDMA_XOFF_TIMEOUT_MS
+#define SL_OT_UART_LDMA_XOFF_TIMEOUT_MS              1000
+#endif
+
 #endif // SL_OT_UART_LDMA_CONFIG_H
